@@ -1,0 +1,1 @@
+{"name":"kast","description":"Canonical CLI guidance for the installed native Kast command.","owner":{"name":"Amichne"},"plugins":[{"name":"kast","source":"./plugins/kast","description":"Canonical CLI guidance for the installed native Kast command."}]}

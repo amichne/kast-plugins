@@ -1,0 +1,399 @@
+#!/bin/sh
+# kast-recipe: mechanical Kast recipes for agents.
+#
+# The agent decides which declaration, which scope, and what a result proves.
+# This command does the mechanical work: projection, every result page, line
+# numbers, documentation-link filtering, and IMPACT request construction.
+# Each command prints one compact JSON document on stdout. A Kast rejection
+# passes through unchanged with Kast's exit status. A recipe refusal prints
+# {"type":"recipe_rejected","reason":TOKEN} and exits 64.
+#
+# Every Kast call passes --json: the parsers below read JSON, and the caller's
+# KAST_OUTPUT_TOON=1 would otherwise encode each projection as TOON.
+#
+# Requires only the installed `kast` command and POSIX sh, sed, grep, sort, uniq and paste.
+set -eu
+
+KAST=${KAST_RECIPE_KAST:-kast}
+# Large enough that evidence is inlined instead of deferred; a deferred entry is reported, never guessed.
+BUDGET=16000000
+
+kast_json() { "$KAST" "$@" --json; }
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  kast-recipe verdict QUERY_FLAGS...
+      Run `kast query QUERY_FLAGS`, read every page, and print one verdict with all rows.
+  kast-recipe call-sites --ref REF [RELATION_SCOPE_FLAGS...]
+      List source uses of REF as file and line, excluding documentation links and imports.
+  kast-recipe call-sites --name NAME --file PATH [--line LINE] [RELATION_SCOPE_FLAGS...]
+      Select a declaration by name and file. Both call-sites and verdict also accept --file PATH --offset N.
+      Example: kast-recipe call-sites --name submit --file src/main/kotlin/Orders.kt --line 42
+  kast-recipe impact --ref REF [--seed N] [--flow KOTLIN_FORWARD_V1|KOTLIN_JAVA_FORWARD_V2]
+      Follow the value produced by the Nth Kotlin call to REF.
+
+QUERY_FLAGS are ordinary `kast query` flags, without --jq, --json or --retain.
+RELATION_SCOPE_FLAGS are --relation-in DIR, --relation-source-set NAME,
+--relation-production-only and --relation-exclude-generated.
+EOF
+    exit 64
+}
+
+refuse() {
+    printf '{"type":"recipe_rejected","reason":"%s"}\n' "$1"
+    exit 64
+}
+
+# Print a captured Kast or recipe document unchanged and exit with its status.
+pass_through() {
+    printf '%s\n' "$1"
+    exit "$2"
+}
+
+# Projections in Kast's embedded jq. String interpolation is unavailable there.
+META='(.document.next_cursor|tostring) + " " + (.document.retention.reference // "none")'
+# Kast counts excluded stored-lambda calls over the original facts, before any page is selected, and omits a zero.
+EXCLUDED='.document.original_evidence_summary.excluded_callback_calls // 0'
+# One evidence page as "WINDOW END DEFERRED".
+EVIDENCE_PAGE='[(.document.evidence_window.type // "FINAL") + " " + ((.document.evidence_window.end // 0)|tostring)
+  + " " + ((.document.deferred_evidence // []) | length | tostring), null]'
+EVIDENCE='((.document.evidence_window.type // "FINAL") == "FINAL") and ((.document.deferred_evidence // []) | length == 0)'
+VERDICT="{type, status: .document.status, exhaustive: .document.coverage.exhaustive,
+  failures: .document.original_evidence_summary.failure_count,
+  omissions: .document.original_evidence_summary.omission_count,
+  total: (.document.row_window.total // (.document.items | length)),
+  excluded_callback_calls: ($EXCLUDED), evidence_complete: ($EVIDENCE)}"
+SYMBOL='if .type == "exact-symbol" then {name, signature, ref, file: .location.file}
+  elif .occurrence then {target: .occurrence.target.qualifiedIdentity, file: .occurrence.occurrence.file,
+    context: .occurrence.context, owner: .occurrence.ownership.declaration.qualifiedIdentity}
+  elif .relation.occurrence then {file: .relation.occurrence.file, caller: .ref}
+  else . end'
+OCCURRENCE='(.occurrence.occurrence.file // .relation.occurrence.file) + "|"
+  + (.occurrence.occurrence.candidateSelector // .relation.occurrence.candidateSelector) + "|"
+  + (.occurrence.context // "CODE")'
+
+meta_of() { printf '%s' "$1" | sed -n 's/^\["\([^"]*\)",.*$/\1/p'; }
+
+# A first page presents only the evidence that fits beside its rows, so its evidence_window can say MORE. Read a
+# retained result's evidence from position 0, after its last row, and settle evidence_complete on all of it. Evidence
+# stays incomplete when a page defers an entry. $1 verdict, $2 result, $3 kind.
+settled_verdict() {
+    verdict=$1 ref=$2 kind=$3
+    case "$verdict" in *'"evidence_complete":false}') ;; *) printf '%s' "$verdict"; return 0 ;; esac
+    if [ "$ref" = "none" ]; then printf '%s' "$verdict"; return 0; fi
+    rows=$(printf '%s' "$verdict" | sed -n 's/^.*"total":\([0-9][0-9]*\),.*$/\1/p')
+    [ -n "$rows" ] || refuse PAGE_UNREADABLE
+    position=0 complete=false
+    while :; do
+        page=$(kast_json result read --ref "$ref" --cursor "$rows" --evidence-cursor "$position" --output "$kind" \
+            --max-returned-bytes "$BUDGET" --jq "$EVIDENCE_PAGE") || pass_through "$page" $?
+        meta=$(meta_of "$page")
+        [ -n "$meta" ] || refuse PAGE_UNREADABLE
+        window=${meta%% *} counts=${meta#* }
+        end=${counts%% *} deferred=${counts#* }
+        [ "$deferred" = 0 ] || break
+        case "$window" in
+            FINAL) complete=true; break ;;
+            MORE) [ "$end" -gt "$position" ] || refuse EVIDENCE_CURSOR_STALLED; position=$end ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "$verdict" | sed "s/\"evidence_complete\":false}\$/\"evidence_complete\":$complete}/"
+}
+
+# Items of every page after the first, with the same requested fields as the initial query.
+remaining_items() {
+    ref=$1 cursor=$2 kind=$3 joined=""
+    if [ -n "$4" ]; then set -- --fields "$4"; else set --; fi
+    while [ "$cursor" != "null" ]; do
+        page=$(kast_json result read --ref "$ref" --cursor "$cursor" --output "$kind" "$@" \
+            --max-returned-bytes "$BUDGET" --jq "[$META, [.document.items[]? | $SYMBOL]]") || pass_through "$page" $?
+        meta=$(meta_of "$page")
+        [ -n "$meta" ] || refuse PAGE_UNREADABLE
+        cursor=${meta%% *}
+        items=$(printf '%s' "$page" | sed -e 's/^\["[^"]*",\[//' -e 's/\]\]$//')
+        if [ -n "$items" ]; then joined=${joined:+$joined,}$items; fi
+    done
+    printf '%s' "$joined"
+}
+
+cmd_verdict() {
+    [ "$#" -gt 0 ] || usage
+    kind=symbols previous="" fields=""
+    for argument in "$@"; do
+        case "$argument" in
+            --jq|--jq=*|--json|--retain) refuse FLAG_OWNED_BY_RECIPE ;;
+            --fields=*) fields=${argument#--fields=} ;;
+        esac
+        if [ "$previous" = "--output" ]; then kind=$argument; fi
+        if [ "$previous" = "--fields" ]; then fields=$argument; fi
+        previous=$argument
+    done
+    projection="[$META, $VERDICT, [.document.items[]? | $SYMBOL]]"
+    if [ "$1" = "--request" ]; then
+        # A request document owns its retention, budget and output; Kast admits no other flag beside it.
+        [ "$#" -eq 2 ] || refuse REQUEST_TAKES_ONE_FILE
+        kind=$(sed -n 's/.*"output":{"type":"\([A-Z_]*\)".*/\1/p' "$2" 2>/dev/null | tr 'A-Z_' 'a-z-')
+        first=$(kast_json query --request "$2" --jq "$projection") || pass_through "$first" $?
+    else
+        first=$(kast_json query "$@" --retain --max-returned-bytes "$BUDGET" --jq "$projection") ||
+            pass_through "$first" $?
+    fi
+    [ -n "$kind" ] || kind=symbols
+    meta=$(meta_of "$first")
+    [ -n "$meta" ] || refuse PAGE_UNREADABLE
+    rest=$(printf '%s' "$first" | sed 's/^\["[^"]*",//')
+    verdict=$(printf '%s' "$rest" | sed 's/^\({[^{}]*}\),.*$/\1/')
+    items=$(printf '%s' "$rest" | sed -e 's/^{[^{}]*},\[//' -e 's/\]\]$//')
+    cursor=${meta%% *} ref=${meta#* }
+    if [ "$cursor" != "null" ]; then
+        [ "$ref" != "none" ] || refuse PAGES_NOT_RETAINED
+        more=$(remaining_items "$ref" "$cursor" "$kind" "$fields") || pass_through "$more" $?
+        if [ -n "$more" ]; then items=${items:+$items,}$more; fi
+    fi
+    verdict=$(settled_verdict "$verdict" "$ref" "$kind") || pass_through "$verdict" $?
+    if [ "$ref" = "none" ]; then handle=null; else handle="\"$ref\""; fi
+    printf '{"verdict":%s,"result":%s,"items":[%s]}\n' "$verdict" "$handle" "$items"
+}
+
+# Discover through the regular paged verdict. Only opaque exact refs cross
+# the shell list boundary. Kast's JSON encoder owns file names and signatures.
+select_declaration() {
+    selector_file=$1 selector_name=$2 selector_line=$3 selector_offset=$4
+    [ -f "$selector_file" ] || refuse SELECTOR_FILE_UNAVAILABLE
+    if [ -n "$selector_name" ] && [ -z "$selector_offset" ]; then
+        set -- --name "$selector_name" --in "$selector_file"
+    elif [ -n "$selector_offset" ] && [ -z "$selector_name$selector_line" ]; then
+        case "$selector_offset" in *[!0-9]*) usage ;; esac
+        set -- --file "$selector_file" --offset "$selector_offset"
+    else
+        usage
+    fi
+    case "$selector_line" in 0*|*[!0-9]*) usage ;; esac
+    discovery=$(SYMBOL='.ref' cmd_verdict "$@" --fields name,signature,location) ||
+        pass_through "$discovery" $?
+    case "$discovery" in
+        '{"verdict":{"type":"complete","status":"complete","exhaustive":true,"failures":0,"omissions":0,'*'"evidence_complete":true}'*) ;;
+        *) refuse SELECTION_INCOMPLETE ;;
+    esac
+    refs=$(printf '%s' "$discovery" | sed -e 's/^.*,"items":\[//' -e 's/\]}$//')
+    if [ -z "$refs" ]; then
+        [ -n "$selector_name" ] || refuse NO_DECLARATION
+        printf '%s\n' '{"type":"recipe_rejected","reason":"NO_DECLARATION","recovery":"Check the declaration name, file, and imported source sets. On older Kast builds that limit the default scope to main and test, use verdict --name NAME --in FILE --source-set SET --fields name,signature,location. Use the matching ref with call-sites --ref REF and repeat --relation-source-set SET for each requested destination set."}'
+        exit 64
+    fi
+    matches=0 selected="" choices="" matched_choices=""
+    while [ -n "$refs" ]; do
+        entry=${refs%%,*}
+        case "$refs" in *,*) refs=${refs#*,} ;; *) refs="" ;; esac
+        ref=$(printf '%s' "$entry" | sed -n 's/^"\(exact:v[0-9][0-9]*:[A-Za-z0-9_-][A-Za-z0-9_-]*\)"$/\1/p')
+        [ -n "$ref" ] || refuse EXACT_REF_UNAVAILABLE
+        if [ -z "$selector_line$choices$refs" ]; then printf '%s' "$ref"; return; fi
+        bounds=$(kast_json source read --ref "$ref" --jq '[.document.text.lines.startInclusive,.document.text.lines.endInclusive]') ||
+            pass_through "$bounds" $?
+        line=$(printf '%s' "$bounds" | sed -n 's/^\[\([1-9][0-9]*\),[1-9][0-9]*\]$/\1/p')
+        last=$(printf '%s' "$bounds" | sed -n 's/^\[[1-9][0-9]*,\([1-9][0-9]*\)\]$/\1/p')
+        [ -n "$line" ] && [ -n "$last" ] || refuse LINE_UNAVAILABLE
+        choices="${choices:+$choices }$ref@$line"
+        if [ -z "$selector_line" ] || { [ "$selector_line" -ge "$line" ] && [ "$selector_line" -le "$last" ]; }; then
+            selected=$ref matches=$((matches + 1))
+            matched_choices="${matched_choices:+$matched_choices }$ref@$line"
+        fi
+    done
+    if [ "$matches" -eq 1 ]; then printf '%s' "$selected"; return; fi
+    reason=AMBIGUOUS_DECLARATION
+    if [ "$matches" -eq 0 ]; then reason=NO_DECLARATION_AT_LINE; else choices=$matched_choices; fi
+    rows=""
+    for choice in $choices; do
+        ref=${choice%@*} line=${choice##*@}
+        projection=".document.items[0] | {location: (.location.file + \":$line\"), signature, ref}"
+        row=$(kast_json query --ref "$ref" --fields name,signature,location --jq "$projection") ||
+            pass_through "$row" $?
+        rows=${rows:+$rows,}$row
+    done
+    printf '{"type":"recipe_rejected","reason":"%s","candidates":[%s]}\n' "$reason" "$rows"
+    exit 64
+}
+
+# Rotate the original arguments once, keeping relation flags and values in order.
+run_selector() {
+    action=$1
+    shift
+    file="" name="" line="" offset="" remaining=$#
+    while [ "$remaining" -gt 0 ]; do
+        flag=$1
+        shift
+        remaining=$((remaining - 1))
+        case "$flag" in
+            --name|--file|--line|--offset)
+                [ "$remaining" -gt 0 ] && [ -n "$1" ] || usage
+                case "$flag" in
+                    --name) [ -z "$name" ] || usage; name=$1 ;;
+                    --file) [ -z "$file" ] || usage; file=$1 ;;
+                    --line) [ -z "$line" ] || usage; line=$1 ;;
+                    --offset) [ -z "$offset" ] || usage; offset=$1 ;;
+                esac
+                shift
+                remaining=$((remaining - 1))
+                ;;
+            *) set -- "$@" "$flag" ;;
+        esac
+    done
+    [ -n "$file" ] || usage
+    resolved=$(select_declaration "$file" "$name" "$line" "$offset") || {
+        status=$?
+        [ -z "$resolved" ] || printf '%s\n' "$resolved"
+        exit "$status"
+    }
+    if [ "$action" = call-sites ]; then
+        cmd_call_sites --ref "$resolved" "$@"
+    else
+        if [ "$#" -eq 0 ]; then set -- --fields name,signature,location; fi
+        cmd_verdict --ref "$resolved" "$@"
+    fi
+}
+
+# Rows "file|candidate|context" of every page after the first, ';'-joined. $1 result, $2 cursor.
+remaining_rows() {
+    ref=$1 cursor=$2 joined=""
+    while [ "$cursor" != "null" ]; do
+        page=$(kast_json result read --ref "$ref" --cursor "$cursor" --output occurrences \
+            --max-returned-bytes "$BUDGET" --jq "[$META, ([.document.items[]? | $OCCURRENCE] | join(\";\"))]") ||
+            pass_through "$page" $?
+        meta=$(meta_of "$page")
+        [ -n "$meta" ] || refuse PAGE_UNREADABLE
+        cursor=${meta%% *}
+        rows=$(printf '%s' "$page" | sed -e 's/^\["[^"]*","//' -e 's/"\]$//')
+        if [ -n "$rows" ]; then joined=${joined:+$joined;}$rows; fi
+    done
+    printf '%s' "$joined"
+}
+
+cmd_call_sites() {
+    [ "${1:-}" = "--ref" ] && [ -n "${2:-}" ] || usage
+    ref=$2
+    shift 2
+    for argument in "$@"; do
+        case "$argument" in
+            --relation-in|--relation-source-set|--relation-production-only|--relation-exclude-generated) ;;
+            --*) refuse FLAG_NOT_A_RELATION_SCOPE ;;
+        esac
+    done
+    first=$(kast_json query --ref "$ref" --relation references --output occurrences "$@" --retain \
+        --max-returned-bytes "$BUDGET" --jq "[$META, $VERDICT, ([.document.items[]? | $OCCURRENCE] | join(\";\"))]") ||
+        pass_through "$first" $?
+    meta=$(meta_of "$first")
+    [ -n "$meta" ] || refuse PAGE_UNREADABLE
+    rest=$(printf '%s' "$first" | sed 's/^\["[^"]*",//')
+    verdict=$(printf '%s' "$rest" | sed 's/^\({[^{}]*}\),.*$/\1/')
+    rows=$(printf '%s' "$rest" | sed -e 's/^{[^{}]*},"//' -e 's/"\]$//')
+    cursor=${meta%% *} retained=${meta#* }
+    if [ "$cursor" != "null" ]; then
+        [ "$retained" != "none" ] || refuse PAGES_NOT_RETAINED
+        more=$(remaining_rows "$retained" "$cursor") || pass_through "$more" $?
+        if [ -n "$more" ]; then rows=${rows:+$rows;}$more; fi
+    fi
+    verdict=$(settled_verdict "$verdict" "$retained" occurrences) || pass_through "$verdict" $?
+    sites="" documentation=0 imports=0
+    remaining=$rows
+    while [ -n "$remaining" ]; do
+        row=${remaining%%;*}
+        case "$remaining" in *';'*) remaining=${remaining#*;} ;; *) remaining="" ;; esac
+        file=${row%%|*}
+        tail=${row#*|}
+        candidate=${tail%%|*}
+        context=${tail#*|}
+        case "$context" in
+            IMPORT|ALIASED_IMPORT)
+                imports=$((imports + 1))
+                continue
+                ;;
+        esac
+        case "$file" in *'"'*|*'\'*|'') refuse PATH_NOT_REPRESENTABLE ;; esac
+        case "$candidate" in candidate:*) ;; *) refuse CANDIDATE_MISSING ;; esac
+        case "$context" in *[!A-Z_]*|'') refuse CONTEXT_UNRECOGNIZED ;; esac
+        # Kast maps the UTF-16 occurrence to its line; no offset arithmetic happens here.
+        line=$(kast_json source read --ref "$candidate" --jq '.document.text.lines.startInclusive') ||
+            pass_through "$line" $?
+        case "$line" in ''|*[!0-9]*) refuse LINE_UNAVAILABLE ;; esac
+        text=$(sed -n "${line}p" "$file" 2>/dev/null) || refuse SOURCE_LINE_UNREADABLE
+        case "$(printf '%s' "$text" | sed 's/^[[:space:]]*//')" in
+            '*'*|'/*'*|'//'*) documentation=$((documentation + 1)) ;;
+            *) sites=${sites:+$sites,}$(printf '{"file":"%s","line":%s,"context":"%s"}' "$file" "$line" "$context") ;;
+        esac
+    done
+    printf '{"verdict":%s,"sites":[%s],"documentation_links":%s,"import_lines":%s}\n' "$verdict" "$sites" "$documentation" "$imports"
+}
+
+cmd_impact() {
+    [ "${1:-}" = "--ref" ] && [ -n "${2:-}" ] || usage
+    ref=$2 seed_index=1 flow=KOTLIN_FORWARD_V1
+    shift 2
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+            --seed) seed_index=$2 ;;
+            --flow) flow=$2 ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+    case "$seed_index" in ''|*[!0-9]*|0*) refuse SEED_INDEX_INVALID ;; esac
+    case "$flow" in KOTLIN_FORWARD_V1|KOTLIN_JAVA_FORWARD_V2) ;; *) refuse FLOW_INVALID ;; esac
+    # The seed is copied from Kast's own callers row; no offset or range is computed here.
+    seed=$(kast_json query --ref "$ref" --relation callers --output occurrences --max-returned-bytes "$BUDGET" \
+        --jq "[.document.items[]? | select(.producerSeed) | .producerSeed] | .[$seed_index - 1] // null") ||
+        pass_through "$seed" $?
+    [ "$seed" != "null" ] || refuse PRODUCER_SEED_UNAVAILABLE
+    request=$(printf '{"request":{"type":"RUN","source":{"type":"IMPACT","seeds":[%s],"declarations":[],"domain":{"type":"WORKSPACE"},"flow":"%s","models":[]},"steps":[],"terminalStep":{"type":"EMIT","output":{"type":"VALUE_PATHS"}},"retention":"RETAIN","executionBudget":{"maxReturnedBytes":%s}}}' "$seed" "$flow" "$BUDGET")
+    if output=$(printf '%s' "$request" | kast_json query --request - \
+        --jq '{type, status: .document.status, paths: (.document.items | length), result: .document.retention.reference}'); then
+        printf '%s\n' "$output"
+        return 0
+    else
+        status=$?
+    fi
+    # A qualified investigation retains its paths; summarize where they stopped.
+    # A rejection retains evidence under "evidence"; a qualified answer under "retention".
+    retained=$(printf '%s' "$output" | sed -n \
+        -e 's/.*"evidence":{"type":"RETAINED","result":"\(result:v1:[0-9a-f-]*\)".*/\1/p' \
+        -e 't' \
+        -e 's/.*"retention":{"kind":"retained","reference":"\(result:v1:[0-9a-f-]*\)".*/\1/p')
+    [ -n "$retained" ] || pass_through "$output" "$status"
+    # The findings of a qualified investigation are qualified too, so Kast prints them unprojected.
+    findings=$(printf '{"request":{"type":"READ_RESULT","result":"%s","output":{"type":"IMPACT_WITNESS","section":"FINDINGS"}}}' "$retained" |
+        kast_json query --request -) || true
+    frontiers=$(printf '%s' "$findings" |
+        grep -o '"terminal":{"type":"[A-Z_]*","cause":"[A-Z_]*"' |
+        sed 's/"terminal":{"type":"\([A-Z_]*\)","cause":"\([A-Z_]*\)"/\1:\2/' |
+        sort | uniq -c |
+        sed 's/^ *\([0-9][0-9]*\) \(.*\)$/{"frontier":"\2","count":\1}/' |
+        paste -s -d, -)
+    printf '{"type":"qualified","result":"%s","frontiers":[%s]}\n' "$retained" "$frontiers"
+    exit "$status"
+}
+
+[ "$#" -gt 0 ] || usage
+command=$1
+shift
+case "$command" in
+    verdict|call-sites)
+        has_file=false has_name=false has_line=false has_offset=false
+        for flag in "$@"; do
+            case "$flag" in --file) has_file=true ;; --name) has_name=true ;; --line) has_line=true ;; --offset) has_offset=true ;; esac
+        done
+        # A positional verdict with additional query flags keeps its native
+        # query semantics. A plain position selects exactly one declaration.
+        if "$has_file" && { [ "$command" = call-sites ] || "$has_name" || "$has_line" || { "$has_offset" && [ "$#" = 4 ]; }; }; then
+            run_selector "$command" "$@"
+            exit
+        fi
+        ;;
+esac
+case "$command" in
+    verdict) cmd_verdict "$@" ;;
+    call-sites) cmd_call_sites "$@" ;;
+    impact) cmd_impact "$@" ;;
+    *) usage ;;
+esac

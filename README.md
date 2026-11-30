@@ -1,2 +1,6 @@
-# kast-plugins
-Kast agent plugin marketplace for Claude Code, Codex, and GitHub Copilot. Generated from amichne/kast on each stable release.
+# Kast agent marketplace
+
+Generated from [amichne/kast](https://github.com/amichne/kast) for each stable release.
+Do not edit this repository by hand. `kast-release.json` names the release that produced it.
+
+The [agent setup guide](https://kast.michne.com/reference/integrations) gives each agent's commands.
