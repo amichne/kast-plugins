@@ -2,7 +2,7 @@
 name: kast
 description: Use Kast to prove claims about Kotlin or Java code in a Gradle workspace from the compiler model. Use it to prove that something is absent ("nothing in module A uses B", "no test calls this"), to combine exact sets of declarations (callers of both X and Y, public API without callers), to measure the blast radius before an edit and compile-check the affected files after it without a build, and to trace where a produced value flows. For callers, call sites, or which declaration an expression resolves to, query Kast first, even when the request names the declaration file or the files to search. Read known source directly for questions about its contents.
 metadata:
-  version: "0.0.5078"
+  version: "0.0.5084"
 ---
 
 # Kast
@@ -109,6 +109,7 @@ scripts/kast-recipe call-sites --ref "$ref" --relation-in core/src/main/kotlin
 ```
 
 Each site has its `file`, `line`, and `context`. Kast supplies the line. The command omits documentation links and import occurrences, and reports their counts in `documentation_links` and `import_lines`.
+A callable reference such as `::build` or `PartEvent::content` passes the function as a value and does not call it. The command omits these and reports their count in `callable_references`.
 The scope flags are `--relation-in`, `--relation-source-set`, `--relation-production-only`, and `--relation-exclude-generated`.
 
 ## Build a working set

@@ -1,7 +1,7 @@
 {
-  "publicVersion": "0.55.0",
-  "buildVersion": "0.0.5078",
-  "sourceRevision": "12eddd7b4801d2571aa07b92f126b772b7bfaeca",
-  "buildRecordSha256": "5391e39d9ca97e89d30773b8a06ad45ac3e3fe99f160cd8c386e29715a6329c3",
-  "marketplaceSha256": "e5da0b1d525a49b41f48da548061b042bd7bf1ab1cc959dbccd71a4709fa5f7f"
+  "publicVersion": "0.55.1",
+  "buildVersion": "0.0.5084",
+  "sourceRevision": "8bbf61cacbf4f792ecadf0f15bd558ac72a354ee",
+  "buildRecordSha256": "17135a7404c139c420c018622de354619813228665ebe3e5fb1f6ba8c6dba99d",
+  "marketplaceSha256": "a8cc7fda939777fe578a0b2a5f8780fc6294bd1ca376aa2da0de0f44d7de1aa5"
 }

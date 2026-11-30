@@ -1,1 +1,1 @@
-{"name":"kast","version":"0.0.5078","description":"Canonical CLI guidance for the installed native Kast command.","license":"GPL-3.0-only","private":true,"pi":{"extensions":["./pi/session-start.ts"],"skills":["./skills"]}}
+{"name":"kast","version":"0.0.5084","description":"Canonical CLI guidance for the installed native Kast command.","license":"GPL-3.0-only","private":true,"pi":{"extensions":["./pi/session-start.ts"],"skills":["./skills"]}}
