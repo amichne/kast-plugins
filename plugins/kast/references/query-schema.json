@@ -431,7 +431,7 @@
             "KIND",
             "FILE"
           ],
-          "description": "Compiler-grounded name, declaration kind, or stable file identity."
+          "description": "Compiler-grounded name, declaration kind, or file path. A relative FILE literal compares with the workspace-relative path that results present; an absolute literal compares with the canonical path."
         },
         "operator": {
           "type": "string",
@@ -498,6 +498,7 @@
             "IMPLEMENTATIONS",
             "INHERITORS",
             "OVERRIDES",
+            "SUPERS",
             "TYPE_USES"
           ],
           "description": "One semantic hop. callers means declarations calling the current symbols; callees means declarations called by them. Choose output type occurrences to return individual relation facts, including repeated use sites."
@@ -604,6 +605,7 @@
             "IMPLEMENTATIONS",
             "INHERITORS",
             "OVERRIDES",
+            "SUPERS",
             "TYPE_USES"
           ]
         },
@@ -2748,6 +2750,23 @@
           "maxLength": 4096
         },
         "includeSubdirectories": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": true
+        },
+        "packageName": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Destination file package statement, not a path. Spans source roots.",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "includeSubpackages": {
           "type": [
             "boolean",
             "null"

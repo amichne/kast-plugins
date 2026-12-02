@@ -2,7 +2,7 @@
 name: kast
 description: Use Kast to prove claims about Kotlin or Java code in a Gradle workspace from the compiler model. Use it to prove that something is absent ("nothing in module A uses B", "no test calls this"), to combine exact sets of declarations (callers of both X and Y, public API without callers), to measure the blast radius before an edit and compile-check the affected files after it without a build, and to trace where a produced value flows. For callers, call sites, or which declaration an expression resolves to, query Kast first, even when the request names the declaration file or the files to search. Read known source directly for questions about its contents.
 metadata:
-  version: "0.0.5084"
+  version: "0.0.5106"
 ---
 
 # Kast
@@ -97,7 +97,7 @@ scripts/kast-recipe verdict --ref "$ref" --relation callers
 scripts/kast-recipe verdict --ref "$ref" --relation implementations --relation callers
 ```
 
-Relations are `references`, `callers`, `callees`, `implementations`, `inheritors`, `overrides`, and `type-uses`.
+Relations are `references`, `callers`, `callees`, `implementations`, `inheritors`, `overrides`, `supers`, and `type-uses`; `supers` climbs from a callable or class to its transitive overridden declarations or base classes and interfaces.
 
 A `callers` row names a calling declaration. It is not a call site.
 A call inside a lambda passed to a non-inline parameter runs later, so Kast does not count its enclosing function as a caller.
@@ -115,6 +115,8 @@ The scope flags are `--relation-in`, `--relation-source-set`, `--relation-produc
 ## Build a working set
 
 Every `verdict` keeps its result. Record each `result` reference with the question that it answers.
+
+For `dispatch-sites`, the final site set is a set: copy only the recipe's site rows, normalize each to its repository-relative `file:line` string, remove exact duplicates, and preserve no declaration or implementation rows unless the recipe itself reports them as use sites. Return each unique string once.
 A retained result holds every row of the investigation, not only the presented page.
 It is immutable. Later stages reuse it without semantic work.
 
@@ -220,6 +222,38 @@ Make the edit. Select the changed declaration again at its current name, file an
 With complete results in the same scope, check that every original call still appears, accounting for moved lines.
 Inspect any missing call. If it now binds to a local function or another overload, qualify the intended call and check its sites again.
 Run `diagnostic check --path PATH` on the affected files.
+
+**Uses through an interface and its implementations:**
+
+A call binds to the declaration its receiver type names. A call through `Store` binds to `Store.save`, and a call on a
+`DiskStore` binds to `DiskStore.save`. `callers` of one declaration misses the other. Use `dispatch-sites` on either one:
+
+```sh
+scripts/kast-recipe dispatch-sites --name save --file src/main/kotlin/demo/Store.kt --line 4 \
+  --impl-production-only --impl-exclude '*.Fake*'
+```
+
+It lists the uses of three kinds of target. The `subject` is the selected declaration.
+A `super` is a declaration it overrides or implements. An `override` is a declaration below it that overrides it.
+Each use has `target`, `target_role`, `caller`, `file` and `line`.
+Select an implementation, such as `FooServiceImpl.process`, to find the uses through its interface.
+
+- `--impl-in`, `--impl-source-set`, `--impl-production-only`, `--impl-tests-only` and `--impl-exclude-generated` scope
+  the overriding declarations. `--impl-include GLOB` and `--impl-exclude GLOB` select them by qualified name.
+  `excluded_overrides` lists each one left out and why.
+- `--site-in`, `--site-source-set`, `--site-production-only`, `--site-tests-only` and `--site-exclude-generated` scope
+  the uses. Without site flags, uses come from production and test sources.
+- To restrict uses to a package, pass `--site-package PACKAGE`, or `--impl-package PACKAGE` for overrides. Kast reads
+  each file's package statement, so the filter covers every source root and includes nested packages. A package usually
+  spans `src/main/java`, `src/main/kotlin` and `src/test/java`. `--site-in` takes one directory. Never pass it a
+  package name, or the selected declaration's own directory, to stand for a package.
+- A directory that meets no source root, or a source-set name the build does not define, is rejected with
+  `SCOPE_DIRECTORY_OUTSIDE_SOURCE_ROOTS` or `SCOPE_SOURCE_SET_NOT_IN_MODEL`. Correct the scope and run again.
+  Never report such a rejection as an empty answer.
+- `complete` is `true` only when all three parts are complete.
+
+Filters choose which declarations' direct uses to list. A use bound to an interface or abstract declaration can still
+run an excluded implementation, such as a fake, at run time. Static resolution cannot narrow it.
 
 **How many times is `A` used, and by how many functions:**
 

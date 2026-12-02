@@ -163,6 +163,7 @@
             "IMPLEMENTATIONS",
             "INHERITORS",
             "OVERRIDES",
+            "SUPERS",
             "TYPE_USES"
           ]
         },
@@ -635,6 +636,20 @@
               "maxLength": 4096
             },
             "includeSubdirectories": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "packageName": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "includeSubpackages": {
               "type": [
                 "boolean",
                 "null"
